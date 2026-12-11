@@ -1,0 +1,7 @@
+# Sample tracker & ad domains for NetShield Proxy
+doubleclick.net
+googlesyndication.com
+google-analytics.com
+facebook.net
+ads.tiktok.com
+telemetry.example.invalid
