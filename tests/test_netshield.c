@@ -1,7 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 #include <arpa/inet.h>
 #include <assert.h>
+#include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -9,6 +11,7 @@
 #include <string.h>
 #include <sys/time.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "blocklist.h"
@@ -275,9 +278,18 @@ static size_t recv_until(int fd, char *buf, size_t cap, const char *needle) {
     return total;
 }
 
-static void start_proxy(NetShieldProxy *proxy, pthread_t *tid, const char *blocklist) {
+/* Settings such as timeouts can be changed between init_proxy and launch_proxy. */
+static void init_proxy(NetShieldProxy *proxy, const char *blocklist) {
     assert(proxy_init(proxy, 0, blocklist) == 0);
+}
+
+static void launch_proxy(NetShieldProxy *proxy, pthread_t *tid) {
     assert(pthread_create(tid, NULL, proxy_thread_fn, proxy) == 0);
+}
+
+static void start_proxy(NetShieldProxy *proxy, pthread_t *tid, const char *blocklist) {
+    init_proxy(proxy, blocklist);
+    launch_proxy(proxy, tid);
 }
 
 static void stop_proxy(NetShieldProxy *proxy, pthread_t tid) {
@@ -424,6 +436,146 @@ static void test_connect_refused_is_502(void) {
     stop_proxy(&proxy, proxy_tid);
 }
 
+static long long mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void sleep_ms(long ms) {
+    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
+    nanosleep(&ts, NULL);
+}
+
+#define SLOW_HOST "slow.netshield.test"
+#define SLOW_DNS_MS 1500
+
+/* Resolver hook: SLOW_HOST takes SLOW_DNS_MS and then fails; anything else is
+ * resolved normally. Runs on the proxy's resolver threads. */
+static int slow_test_resolver(const char *node, const char *service, const struct addrinfo *hints,
+                              struct addrinfo **res) {
+    if (strcmp(node, SLOW_HOST) == 0) {
+        sleep_ms(SLOW_DNS_MS);
+        return EAI_NONAME;
+    }
+    return getaddrinfo(node, service, hints, res);
+}
+
+static void connect_tunnel(int fd, uint16_t port) {
+    char req[256];
+    int n = snprintf(req, sizeof(req), "CONNECT 127.0.0.1:%u HTTP/1.1\r\n\r\n", (unsigned)port);
+    assert(n > 0 && (size_t)n < sizeof(req));
+    send_all(fd, req, (size_t)n);
+    char rbuf[256];
+    recv_until(fd, rbuf, sizeof(rbuf), "\r\n\r\n");
+    assert(strstr(rbuf, "200 Connection Established\r\n\r\n") != NULL);
+}
+
+static void echo_roundtrip(int fd, const char *msg) {
+    send_all(fd, msg, strlen(msg));
+    char rbuf[256];
+    recv_until(fd, rbuf, sizeof(rbuf), msg);
+    assert(strcmp(rbuf, msg) == 0);
+}
+
+/* A slow DNS lookup must not stall other connections, a client that hangs up
+ * mid-lookup must be handled, and a late result for a slot that was reused
+ * by another client must not touch that client. */
+static void test_slow_dns_does_not_block_others(void) {
+    MockUpstream up;
+    pthread_t up_tid, proxy_tid;
+    mock_start(&up, MOCK_ECHO, &up_tid);
+    NetShieldProxy proxy;
+    init_proxy(&proxy, NULL);
+    proxy.resolve = slow_test_resolver;
+    launch_proxy(&proxy, &proxy_tid);
+
+    const char *slow_req = "CONNECT " SLOW_HOST ":443 HTTP/1.1\r\n\r\n";
+    long long t0 = mono_ms();
+    int a = connect_local(proxy.bound_port); /* waits for the slow lookup */
+    send_all(a, slow_req, strlen(slow_req));
+    sleep_ms(50);
+    int gone = connect_local(proxy.bound_port); /* leaves during its lookup */
+    send_all(gone, slow_req, strlen(slow_req));
+    sleep_ms(50);
+    close(gone);
+    sleep_ms(100); /* let the proxy notice, so b likely reuses gone's slot */
+
+    long long tb = mono_ms();
+    int b = connect_local(proxy.bound_port);
+    connect_tunnel(b, up.port);
+    echo_roundtrip(b, "ping");
+    assert(mono_ms() - tb < SLOW_DNS_MS / 2);
+
+    char rbuf[1024];
+    recv_all(a, rbuf, sizeof(rbuf));
+    assert(strstr(rbuf, "502 Bad Gateway") != NULL);
+    assert(mono_ms() - t0 >= SLOW_DNS_MS - 100);
+    close(a);
+
+    /* Both slow results have arrived by now; b's tunnel is unaffected. */
+    sleep_ms(200);
+    echo_roundtrip(b, "pong");
+    close(b);
+    mock_finish(&up, up_tid);
+    stop_proxy(&proxy, proxy_tid);
+}
+
+/* Slowloris: a client trickling header lines is cut off once the header
+ * timeout passes, however active it is. */
+static void test_header_timeout_closes_slowloris(void) {
+    NetShieldProxy proxy;
+    pthread_t proxy_tid;
+    init_proxy(&proxy, NULL);
+    proxy.header_timeout_ms = 300;
+    launch_proxy(&proxy, &proxy_tid);
+
+    int c = connect_local(proxy.bound_port);
+    long long t0 = mono_ms();
+    const char *first = "GET http://127.0.0.1/ HTTP/1.1\r\n";
+    send_all(c, first, strlen(first));
+    for (int i = 0; i < 30; ++i) {
+        struct pollfd pfd = {.fd = c, .events = POLLIN, .revents = 0};
+        if (poll(&pfd, 1, 100) > 0) break;
+        const char *line = "X-Slow: 1\r\n";
+        (void)send(c, line, strlen(line), 0);
+    }
+    char rbuf[1024];
+    recv_all(c, rbuf, sizeof(rbuf));
+    long long elapsed = mono_ms() - t0;
+    assert(strstr(rbuf, "408 Request Timeout") != NULL);
+    assert(elapsed >= 250 && elapsed < 2000);
+    close(c);
+    stop_proxy(&proxy, proxy_tid);
+}
+
+/* An established tunnel stays open while traffic flows and is closed once it
+ * has been idle for the idle timeout. */
+static void test_idle_tunnel_closed(void) {
+    MockUpstream up;
+    pthread_t up_tid, proxy_tid;
+    mock_start(&up, MOCK_ECHO, &up_tid);
+    NetShieldProxy proxy;
+    init_proxy(&proxy, NULL);
+    proxy.idle_timeout_ms = 400;
+    launch_proxy(&proxy, &proxy_tid);
+
+    int c = connect_local(proxy.bound_port);
+    connect_tunnel(c, up.port);
+    for (int i = 0; i < 4; ++i) { /* 800 ms in total, but never idle for 400 ms */
+        sleep_ms(200);
+        echo_roundtrip(c, "beat");
+    }
+    long long t0 = mono_ms();
+    char b;
+    assert(recv(c, &b, 1, 0) == 0); /* proxy closes the idle tunnel */
+    long long elapsed = mono_ms() - t0;
+    assert(elapsed >= 300 && elapsed < 2000);
+    close(c);
+    mock_finish(&up, up_tid); /* upstream side was closed too */
+    stop_proxy(&proxy, proxy_tid);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_blocklist_o1_and_subdomains();
@@ -435,6 +587,9 @@ int main(void) {
     test_connect_early_data_forwarded();
     test_tunnel_backpressure_and_half_close();
     test_connect_refused_is_502();
+    test_slow_dns_does_not_block_others();
+    test_header_timeout_closes_slowloris();
+    test_idle_tunnel_closed();
     printf("All netshield-proxy-c tests passed!\n");
     return 0;
 }

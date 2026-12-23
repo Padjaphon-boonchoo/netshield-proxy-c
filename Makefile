@@ -16,7 +16,7 @@ build/%.o: src/%.c | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build/netshield: $(OBJS) src/main.c | build
-	$(CC) $(CFLAGS) $(OBJS) src/main.c -o $@
+	$(CC) $(CFLAGS) $(OBJS) src/main.c -o $@ -pthread
 
 test: | build
 	$(CC) $(SAN_FLAGS) $(SRCS) tests/test_netshield.c -o build/test_runner -lpthread
