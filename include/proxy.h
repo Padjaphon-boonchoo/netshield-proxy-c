@@ -24,7 +24,7 @@ typedef struct {
     DomainTable traffic;
     uint64_t total_allowed;
     uint64_t total_blocked;
-    volatile int running;
+    _Atomic int running; /* written by proxy_stop()/signal handler, read by the poll loop */
 
     /* Settings; change them after proxy_init() and before proxy_run_loop().
      * A timeout <= 0 disables it. */
