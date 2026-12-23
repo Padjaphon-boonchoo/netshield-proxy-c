@@ -11,17 +11,40 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "http_parser.h"
 
 #define MAX_CONNS 64
 #define IO_BUF_SIZE 8192
+#define REQ_BUF_SIZE 8192
+#define CONNECT_TIMEOUT_MS 10000
+#define DRAIN_TIMEOUT_MS 2000
+#define STATS_JSON_CAP 65536
+
+#ifdef MSG_NOSIGNAL
+#define SEND_FLAGS MSG_NOSIGNAL
+#else
+#define SEND_FLAGS 0
+#endif
 
 typedef enum {
-    CONN_READING_REQ = 0,
-    CONN_TUNNELING = 1
+    CONN_READING_REQ = 0, /* waiting for a complete request header */
+    CONN_CONNECTING,      /* non-blocking connect to upstream in progress */
+    CONN_TUNNELING,       /* CONNECT: opaque bidirectional relay */
+    CONN_FORWARDING,      /* plain HTTP: one request, relay response, then close */
+    CONN_CLOSING,         /* flush a locally generated response, then drain */
+    CONN_DRAINING         /* response sent, write side shut: discard client input until EOF/timeout */
 } ConnState;
+
+/* Bytes received from one side and not yet written to the other. */
+typedef struct {
+    char *data;
+    size_t len;
+    size_t off;
+    size_t cap;
+} Pending;
 
 typedef struct {
     int in_use;
@@ -29,9 +52,33 @@ typedef struct {
     int upstream_fd;
     ConnState state;
     char host[256];
-    char req_buf[8192];
+    char req_buf[REQ_BUF_SIZE];
     size_t req_len;
+    int is_connect;
+
+    Pending to_upstream;
+    Pending to_client;
+
+    int client_eof;        /* client finished sending */
+    int upstream_eof;      /* upstream finished sending */
+    int upstream_wr_shut;  /* we have half-closed upstream */
+    int client_wr_shut;    /* we have half-closed the client */
+
+    /* Plain HTTP request body still to forward; further client bytes are never
+     * forwarded (they would be a second request bypassing the blocklist). */
+    uint64_t body_remaining;
+    int body_until_close;  /* Transfer-Encoding: relay until upstream closes */
+
+    struct addrinfo *addrs;
+    struct addrinfo *next_addr;
+    long long deadline_ms; /* connect timeout or drain timeout */
 } ProxyConn;
+
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 static int set_nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
@@ -39,58 +86,105 @@ static int set_nonblocking(int fd) {
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-static int connect_upstream(const char *host, uint16_t port) {
-    char port_str[16];
-    snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
-
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-
-    if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) {
-        return -1;
-    }
-
-    int fd = -1;
-    for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
-        fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-        if (fd < 0) continue;
-        if (connect(fd, p->ai_addr, p->ai_addrlen) == 0) {
-            set_nonblocking(fd);
-            break;
-        }
-        close(fd);
-        fd = -1;
-    }
-    freeaddrinfo(res);
-    return fd;
+static void no_sigpipe(int fd) {
+#ifdef SO_NOSIGPIPE
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
+#else
+    (void)fd;
+#endif
 }
 
-static void send_all_blocking_brief(int fd, const char *data, size_t len) {
-    size_t sent = 0;
-    while (sent < len) {
-        ssize_t n = send(fd, data + sent, len - sent, 0);
-        if (n > 0) {
-            sent += (size_t)n;
-        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            struct pollfd pfd = {.fd = fd, .events = POLLOUT};
-            if (poll(&pfd, 1, 200) <= 0) break;
-        } else {
-            break;
+static int would_block(void) {
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+}
+
+static int pending_empty(const Pending *p) {
+    return p->off == p->len;
+}
+
+static int pending_append(Pending *p, const char *data, size_t n) {
+    if (pending_empty(p)) p->off = p->len = 0;
+    if (n > p->cap - p->len) {
+        if (p->off > 0) {
+            memmove(p->data, p->data + p->off, p->len - p->off);
+            p->len -= p->off;
+            p->off = 0;
+        }
+        if (n > p->cap - p->len) {
+            size_t ncap = p->cap ? p->cap : IO_BUF_SIZE;
+            while (ncap - p->len < n) ncap *= 2;
+            char *grown = realloc(p->data, ncap);
+            if (!grown) return -1;
+            p->data = grown;
+            p->cap = ncap;
         }
     }
+    memcpy(p->data + p->len, data, n);
+    p->len += n;
+    return 0;
+}
+
+/* Write as much pending data as the socket accepts. Returns -1 on a hard error. */
+static int pending_flush(int fd, Pending *p) {
+    while (!pending_empty(p)) {
+        ssize_t n = send(fd, p->data + p->off, p->len - p->off, SEND_FLAGS);
+        if (n > 0) {
+            p->off += (size_t)n;
+        } else if (n < 0 && would_block()) {
+            return 0;
+        } else {
+            return -1;
+        }
+    }
+    p->off = p->len = 0;
+    return 0;
+}
+
+static void pending_free(Pending *p) {
+    free(p->data);
+    memset(p, 0, sizeof(*p));
+}
+
+static void reset_conn(ProxyConn *c) {
+    memset(c, 0, sizeof(*c));
+    c->client_fd = -1;
+    c->upstream_fd = -1;
 }
 
 static void close_conn(ProxyConn *c) {
     if (!c->in_use) return;
     if (c->client_fd >= 0) close(c->client_fd);
     if (c->upstream_fd >= 0) close(c->upstream_fd);
-    c->in_use = 0;
-    c->client_fd = -1;
-    c->upstream_fd = -1;
-    c->req_len = 0;
+    if (c->addrs) freeaddrinfo(c->addrs);
+    pending_free(&c->to_upstream);
+    pending_free(&c->to_client);
+    reset_conn(c);
 }
+
+/* Queue a locally generated response; the connection closes once it is sent. */
+static int respond_and_close(ProxyConn *c, const char *resp, size_t len) {
+    if (c->upstream_fd >= 0) {
+        close(c->upstream_fd);
+        c->upstream_fd = -1;
+    }
+    c->state = CONN_CLOSING;
+    return pending_append(&c->to_client, resp, len);
+}
+
+static int respond_str(ProxyConn *c, const char *resp) {
+    return respond_and_close(c, resp, strlen(resp));
+}
+
+static const char RESP_400[] = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 11\r\n\r\nBad Request";
+static const char RESP_431[] =
+    "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+static const char RESP_403[] =
+    "HTTP/1.1 403 Forbidden\r\nX-NetShield-Blocked: 1\r\n"
+    "Connection: close\r\nContent-Length: 27\r\n\r\nBlocked by NetShield Proxy\n";
+static const char RESP_502[] = "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 11\r\n\r\nBad Gateway";
+static const char RESP_504[] =
+    "HTTP/1.1 504 Gateway Timeout\r\nConnection: close\r\nContent-Length: 15\r\n\r\nGateway Timeout";
 
 int proxy_init(NetShieldProxy *proxy, uint16_t port, const char *blocklist_path) {
     memset(proxy, 0, sizeof(*proxy));
@@ -107,7 +201,11 @@ int proxy_init(NetShieldProxy *proxy, uint16_t port, const char *blocklist_path)
     }
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
+    if (fd < 0) {
+        domain_table_free(&proxy->blocklist);
+        domain_table_free(&proxy->traffic);
+        return -1;
+    }
     int yes = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
 
@@ -119,6 +217,8 @@ int proxy_init(NetShieldProxy *proxy, uint16_t port, const char *blocklist_path)
 
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 64) != 0) {
         close(fd);
+        domain_table_free(&proxy->blocklist);
+        domain_table_free(&proxy->traffic);
         return -1;
     }
 
@@ -145,107 +245,333 @@ void proxy_free(NetShieldProxy *proxy) {
     domain_table_free(&proxy->traffic);
 }
 
+/* Start a non-blocking connect to the next candidate address.
+ * Returns 0 if a connect is in progress or done, -1 if no address is left. */
+static int start_next_connect(ProxyConn *c) {
+    if (c->upstream_fd >= 0) {
+        close(c->upstream_fd);
+        c->upstream_fd = -1;
+    }
+    while (c->next_addr) {
+        struct addrinfo *a = c->next_addr;
+        c->next_addr = a->ai_next;
+        int fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+        if (fd < 0) continue;
+        if (set_nonblocking(fd) != 0) {
+            close(fd);
+            continue;
+        }
+        no_sigpipe(fd);
+        if (connect(fd, a->ai_addr, a->ai_addrlen) == 0 || errno == EINPROGRESS || errno == EINTR) {
+            c->upstream_fd = fd;
+            c->deadline_ms = now_ms() + CONNECT_TIMEOUT_MS;
+            return 0;
+        }
+        close(fd);
+    }
+    return -1;
+}
+
+static void on_upstream_connected(NetShieldProxy *proxy, ProxyConn *c) {
+    freeaddrinfo(c->addrs);
+    c->addrs = c->next_addr = NULL;
+    proxy->total_allowed++;
+    if (c->is_connect) {
+        static const char ok[] = "HTTP/1.1 200 Connection Established\r\n\r\n";
+        if (pending_append(&c->to_client, ok, sizeof(ok) - 1) != 0) {
+            close_conn(c);
+            return;
+        }
+        c->state = CONN_TUNNELING;
+    } else {
+        c->state = CONN_FORWARDING;
+    }
+}
+
 static void handle_client_request(NetShieldProxy *proxy, ProxyConn *c) {
     ParsedHttpRequest req;
     int rc = parse_http_proxy_request(c->req_buf, c->req_len, &req);
-    if (rc == 1) return; /* Wait for more header bytes */
+    if (rc == 1) {
+        /* Wait for more header bytes, unless the buffer is already full. */
+        if (c->req_len >= sizeof(c->req_buf) - 1 && respond_str(c, RESP_431) != 0) close_conn(c);
+        return;
+    }
     if (rc < 0) {
-        const char *bad = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 11\r\n\r\nBad Request";
-        send_all_blocking_brief(c->client_fd, bad, strlen(bad));
-        close_conn(c);
+        if (respond_str(c, RESP_400) != 0) close_conn(c);
         return;
     }
 
     /* Built-in live telemetry endpoint: http://netshield.local/stats */
     if (!req.is_connect && strcmp(req.host, "netshield.local") == 0 && strcmp(req.path, "/stats") == 0) {
-        char json[4096];
-        size_t jlen = traffic_format_json(&proxy->traffic, proxy->total_allowed, proxy->total_blocked, json, sizeof(json));
+        char *json = malloc(STATS_JSON_CAP);
+        if (!json) {
+            close_conn(c);
+            return;
+        }
+        size_t jlen = traffic_format_json(&proxy->traffic, proxy->total_allowed, proxy->total_blocked, json,
+                                          STATS_JSON_CAP);
         char hdr[256];
-        int hlen = snprintf(
-            hdr, sizeof(hdr),
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %zu\r\n\r\n",
-            jlen
-        );
-        send_all_blocking_brief(c->client_fd, hdr, (size_t)hlen);
-        send_all_blocking_brief(c->client_fd, json, jlen);
-        close_conn(c);
+        int hlen = snprintf(hdr, sizeof(hdr),
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                            "Content-Length: %zu\r\n\r\n",
+                            jlen);
+        int bad = hlen < 0 || (size_t)hlen >= sizeof(hdr) || respond_and_close(c, hdr, (size_t)hlen) != 0 ||
+                  pending_append(&c->to_client, json, jlen) != 0;
+        free(json);
+        if (bad) close_conn(c);
         return;
     }
 
     if (domain_table_is_blocked(&proxy->blocklist, req.host)) {
         proxy->total_blocked++;
-        /* Mirror hit count into traffic table for stats visibility */
-        traffic_record_domain_bytes(&proxy->traffic, req.host, 0);
-        const char *blocked =
-            "HTTP/1.1 403 Forbidden\r\nX-NetShield-Blocked: 1\r\n"
-            "Connection: close\r\nContent-Length: 27\r\n\r\nBlocked by NetShield Proxy\n";
-        send_all_blocking_brief(c->client_fd, blocked, strlen(blocked));
-        close_conn(c);
+        traffic_record_blocked_hit(&proxy->traffic, req.host);
+        if (respond_str(c, RESP_403) != 0) close_conn(c);
         return;
     }
 
-    int up_fd = connect_upstream(req.host, req.port);
-    if (up_fd < 0) {
-        const char *err = "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 11\r\n\r\nBad Gateway";
-        send_all_blocking_brief(c->client_fd, err, strlen(err));
-        close_conn(c);
-        return;
-    }
-
-    proxy->total_allowed++;
-    snprintf(c->host, sizeof(c->host), "%s", req.host);
-    c->upstream_fd = up_fd;
-    c->state = CONN_TUNNELING;
+    memcpy(c->host, req.host, sizeof(c->host));
+    c->is_connect = req.is_connect;
+    const char *extra = c->req_buf + req.header_end_offset;
+    size_t extra_len = c->req_len - req.header_end_offset;
 
     if (req.is_connect) {
-        const char *ok = "HTTP/1.1 200 Connection Established\r\n\r\n";
-        send_all_blocking_brief(c->client_fd, ok, strlen(ok));
-    } else {
-        /* Rewrite proxy-style absolute URI to origin-form request line and forward remaining headers/body */
-        char forward_hdr[2048];
-        const char *first_crlf = strstr(c->req_buf, "\r\n");
-        size_t rest_offset = first_crlf ? (size_t)(first_crlf + 2 - c->req_buf) : c->req_len;
-        int flen = snprintf(forward_hdr, sizeof(forward_hdr), "%s %s HTTP/1.1\r\n", req.method, req.path);
-        send_all_blocking_brief(up_fd, forward_hdr, (size_t)flen);
-        if (rest_offset < c->req_len) {
-            send_all_blocking_brief(up_fd, c->req_buf + rest_offset, c->req_len - rest_offset);
-            traffic_record_domain_bytes(&proxy->traffic, c->host, (uint64_t)(c->req_len - rest_offset));
+        /* Bytes the client sent right after the CONNECT header belong to the tunnel. */
+        if (extra_len > 0 && pending_append(&c->to_upstream, extra, extra_len) != 0) {
+            close_conn(c);
+            return;
         }
+    } else {
+        char head[REQ_BUF_SIZE + 2048];
+        size_t hlen = http_build_upstream_head(c->req_buf, &req, head, sizeof(head));
+        if (hlen == 0) {
+            if (respond_str(c, RESP_431) != 0) close_conn(c);
+            return;
+        }
+        c->body_until_close = req.chunked;
+        c->body_remaining = req.has_content_length ? req.content_length : 0;
+        size_t body_now = extra_len;
+        if (!c->body_until_close && body_now > c->body_remaining) body_now = (size_t)c->body_remaining;
+        if (!c->body_until_close) c->body_remaining -= body_now;
+        if (pending_append(&c->to_upstream, head, hlen) != 0 ||
+            pending_append(&c->to_upstream, extra, body_now) != 0) {
+            close_conn(c);
+            return;
+        }
+        traffic_record_domain_bytes(&proxy->traffic, c->host, (uint64_t)(hlen + body_now));
     }
     c->req_len = 0;
+
+    /* Note: name resolution is still a blocking getaddrinfo() call (see README). */
+    char port_str[8];
+    int pn = snprintf(port_str, sizeof(port_str), "%u", (unsigned)req.port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (pn < 0 || (size_t)pn >= sizeof(port_str) || getaddrinfo(req.host, port_str, &hints, &c->addrs) != 0) {
+        c->addrs = NULL;
+        if (respond_str(c, RESP_502) != 0) close_conn(c);
+        return;
+    }
+    c->next_addr = c->addrs;
+    c->state = CONN_CONNECTING;
+    if (start_next_connect(c) != 0) {
+        if (respond_str(c, RESP_502) != 0) close_conn(c);
+    }
+}
+
+/* Called when the upstream socket of a CONNECTING conn is writable/errored, or on timeout. */
+static void check_connect(NetShieldProxy *proxy, ProxyConn *c, int timed_out) {
+    int err = 0;
+    socklen_t elen = sizeof(err);
+    if (!timed_out && getsockopt(c->upstream_fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0) {
+        on_upstream_connected(proxy, c);
+        return;
+    }
+    if (start_next_connect(c) == 0) return;
+    if (respond_str(c, timed_out ? RESP_504 : RESP_502) != 0) close_conn(c);
+}
+
+/* Finish a connection gracefully: closing a socket that still has unread input
+ * makes the kernel send RST, which can destroy the response we just sent. So
+ * shut our write side and discard whatever the client still sends. */
+static void begin_drain(ProxyConn *c) {
+    if (c->upstream_fd >= 0) {
+        close(c->upstream_fd);
+        c->upstream_fd = -1;
+    }
+    shutdown(c->client_fd, SHUT_WR);
+    c->state = CONN_DRAINING;
+    c->deadline_ms = now_ms() + DRAIN_TIMEOUT_MS;
+}
+
+static int client_wants_read(const ProxyConn *c) {
+    if (c->state == CONN_READING_REQ || c->state == CONN_DRAINING) return 1;
+    if (c->client_eof || !pending_empty(&c->to_upstream)) return 0;
+    if (c->state == CONN_TUNNELING) return 1;
+    if (c->state == CONN_FORWARDING) return c->body_until_close || c->body_remaining > 0;
+    return 0;
+}
+
+static int upstream_wants_read(const ProxyConn *c) {
+    if (c->state != CONN_TUNNELING && c->state != CONN_FORWARDING) return 0;
+    return !c->upstream_eof && pending_empty(&c->to_client);
+}
+
+/* Returns -1 if the connection was closed. */
+static int read_client(NetShieldProxy *proxy, ProxyConn *c) {
+    if (c->state == CONN_READING_REQ) {
+        size_t room = sizeof(c->req_buf) - 1 - c->req_len;
+        ssize_t n = recv(c->client_fd, c->req_buf + c->req_len, room, 0);
+        if (n < 0 && would_block()) return 0;
+        if (n <= 0) {
+            close_conn(c);
+            return -1;
+        }
+        c->req_len += (size_t)n;
+        c->req_buf[c->req_len] = '\0';
+        handle_client_request(proxy, c);
+        return c->in_use ? 0 : -1;
+    }
+
+    char buf[IO_BUF_SIZE];
+    if (c->state == CONN_DRAINING) {
+        ssize_t n = recv(c->client_fd, buf, sizeof(buf), 0);
+        if (n < 0 && would_block()) return 0;
+        if (n <= 0) {
+            close_conn(c);
+            return -1;
+        }
+        return 0; /* discarded */
+    }
+
+    size_t want = sizeof(buf);
+    if (c->state == CONN_FORWARDING && !c->body_until_close && c->body_remaining < want) {
+        want = (size_t)c->body_remaining;
+    }
+    ssize_t n = recv(c->client_fd, buf, want, 0);
+    if (n < 0 && would_block()) return 0;
+    if (n < 0) {
+        close_conn(c);
+        return -1;
+    }
+    if (n == 0) {
+        c->client_eof = 1;
+        return 0;
+    }
+    if (c->state == CONN_FORWARDING && !c->body_until_close) c->body_remaining -= (uint64_t)n;
+    if (pending_append(&c->to_upstream, buf, (size_t)n) != 0) {
+        close_conn(c);
+        return -1;
+    }
+    traffic_record_domain_bytes(&proxy->traffic, c->host, (uint64_t)n);
+    return 0;
+}
+
+static int read_upstream(NetShieldProxy *proxy, ProxyConn *c) {
+    char buf[IO_BUF_SIZE];
+    ssize_t n = recv(c->upstream_fd, buf, sizeof(buf), 0);
+    if (n < 0 && would_block()) return 0;
+    if (n < 0) {
+        close_conn(c);
+        return -1;
+    }
+    if (n == 0) {
+        c->upstream_eof = 1;
+        return 0;
+    }
+    if (pending_append(&c->to_client, buf, (size_t)n) != 0) {
+        close_conn(c);
+        return -1;
+    }
+    traffic_record_domain_bytes(&proxy->traffic, c->host, (uint64_t)n);
+    return 0;
+}
+
+/* Propagate half-closes and decide when a connection is finished. */
+static void settle_conn(ProxyConn *c) {
+    if (!c->in_use) return;
+    if (c->state == CONN_CLOSING) {
+        if (pending_empty(&c->to_client)) begin_drain(c);
+        return;
+    }
+    if (c->state == CONN_FORWARDING) {
+        /* Response ends when upstream closes (we sent Connection: close). */
+        if (c->upstream_eof && pending_empty(&c->to_client)) begin_drain(c);
+        return;
+    }
+    if (c->state != CONN_TUNNELING) return;
+    if (c->client_eof && pending_empty(&c->to_upstream) && !c->upstream_wr_shut) {
+        shutdown(c->upstream_fd, SHUT_WR);
+        c->upstream_wr_shut = 1;
+    }
+    if (c->upstream_eof && pending_empty(&c->to_client) && !c->client_wr_shut) {
+        shutdown(c->client_fd, SHUT_WR);
+        c->client_wr_shut = 1;
+    }
+    if (c->upstream_wr_shut && c->client_wr_shut) close_conn(c);
+}
+
+static void service_conn(NetShieldProxy *proxy, ProxyConn *c, short crev, short urev) {
+    if (c->state == CONN_CONNECTING) {
+        if (urev != 0) check_connect(proxy, c, 0);
+        if (!c->in_use) return;
+    }
+    if ((crev & POLLOUT) && pending_flush(c->client_fd, &c->to_client) != 0) {
+        close_conn(c);
+        return;
+    }
+    if ((urev & POLLOUT) && c->state != CONN_CONNECTING && c->upstream_fd >= 0 &&
+        pending_flush(c->upstream_fd, &c->to_upstream) != 0) {
+        close_conn(c);
+        return;
+    }
+    if ((crev & (POLLIN | POLLHUP | POLLERR)) && client_wants_read(c) && read_client(proxy, c) != 0) return;
+    if ((urev & (POLLIN | POLLHUP | POLLERR)) && upstream_wants_read(c) && read_upstream(proxy, c) != 0) return;
+    /* Opportunistic flush of data just queued, so we do not wait a poll round. */
+    if (c->state != CONN_CONNECTING && c->upstream_fd >= 0 && pending_flush(c->upstream_fd, &c->to_upstream) != 0) {
+        close_conn(c);
+        return;
+    }
+    if (pending_flush(c->client_fd, &c->to_client) != 0) {
+        close_conn(c);
+        return;
+    }
+    settle_conn(c);
 }
 
 int proxy_run_loop(NetShieldProxy *proxy) {
     ProxyConn *conns = calloc(MAX_CONNS, sizeof(ProxyConn));
     if (!conns) return -1;
-    for (int i = 0; i < MAX_CONNS; ++i) {
-        conns[i].client_fd = -1;
-        conns[i].upstream_fd = -1;
-    }
+    for (int i = 0; i < MAX_CONNS; ++i) reset_conn(&conns[i]);
+
+    struct pollfd pfds[1 + MAX_CONNS * 2];
+    int cli_idx[MAX_CONNS], up_idx[MAX_CONNS];
 
     while (proxy->running) {
-        struct pollfd pfds[1 + MAX_CONNS * 2];
-        int map_idx[1 + MAX_CONNS * 2];
-        int map_is_up[1 + MAX_CONNS * 2];
         nfds_t nfds = 0;
-
-        pfds[nfds] = (struct pollfd){.fd = proxy->listen_fd, .events = POLLIN, .revents = 0};
-        map_idx[nfds] = -1;
-        map_is_up[nfds] = 0;
-        nfds++;
+        pfds[nfds++] = (struct pollfd){.fd = proxy->listen_fd, .events = POLLIN, .revents = 0};
 
         for (int i = 0; i < MAX_CONNS; ++i) {
-            if (!conns[i].in_use) continue;
-            pfds[nfds] = (struct pollfd){.fd = conns[i].client_fd, .events = POLLIN, .revents = 0};
-            map_idx[nfds] = i;
-            map_is_up[nfds] = 0;
-            nfds++;
-            if (conns[i].upstream_fd >= 0) {
-                pfds[nfds] = (struct pollfd){.fd = conns[i].upstream_fd, .events = POLLIN, .revents = 0};
-                map_idx[nfds] = i;
-                map_is_up[nfds] = 1;
-                nfds++;
+            ProxyConn *c = &conns[i];
+            cli_idx[i] = up_idx[i] = -1;
+            if (!c->in_use) continue;
+
+            short cev = 0, uev = 0;
+            if (client_wants_read(c)) cev |= POLLIN;
+            if (!pending_empty(&c->to_client)) cev |= POLLOUT;
+            if (c->upstream_fd >= 0) {
+                if (c->state == CONN_CONNECTING) uev |= POLLOUT;
+                else {
+                    if (upstream_wants_read(c)) uev |= POLLIN;
+                    if (!pending_empty(&c->to_upstream)) uev |= POLLOUT;
+                }
             }
+            /* fd -1 makes poll ignore an idle side instead of spinning on POLLHUP. */
+            cli_idx[i] = (int)nfds;
+            pfds[nfds++] = (struct pollfd){.fd = cev ? c->client_fd : -1, .events = cev, .revents = 0};
+            up_idx[i] = (int)nfds;
+            pfds[nfds++] = (struct pollfd){.fd = uev ? c->upstream_fd : -1, .events = uev, .revents = 0};
         }
 
         int ready = poll(pfds, nfds, 50);
@@ -253,20 +579,18 @@ int proxy_run_loop(NetShieldProxy *proxy) {
             if (errno == EINTR) continue;
             break;
         }
-        if (ready == 0) continue;
 
         if (pfds[0].revents & POLLIN) {
             int cfd = accept(proxy->listen_fd, NULL, NULL);
             if (cfd >= 0) {
                 int placed = 0;
-                for (int i = 0; i < MAX_CONNS; ++i) {
+                for (int i = 0; set_nonblocking(cfd) == 0 && i < MAX_CONNS; ++i) {
                     if (!conns[i].in_use) {
-                        set_nonblocking(cfd);
+                        no_sigpipe(cfd);
+                        reset_conn(&conns[i]);
                         conns[i].in_use = 1;
                         conns[i].client_fd = cfd;
-                        conns[i].upstream_fd = -1;
                         conns[i].state = CONN_READING_REQ;
-                        conns[i].req_len = 0;
                         placed = 1;
                         break;
                     }
@@ -275,37 +599,18 @@ int proxy_run_loop(NetShieldProxy *proxy) {
             }
         }
 
-        for (nfds_t p = 1; p < nfds; ++p) {
-            if (pfds[p].revents == 0) continue;
-            int idx = map_idx[p];
-            if (!conns[idx].in_use) continue;
-
-            if (!map_is_up[p] && conns[idx].state == CONN_READING_REQ) {
-                ssize_t n = recv(
-                    conns[idx].client_fd,
-                    conns[idx].req_buf + conns[idx].req_len,
-                    sizeof(conns[idx].req_buf) - conns[idx].req_len - 1,
-                    0
-                );
-                if (n <= 0) {
-                    close_conn(&conns[idx]);
-                    continue;
-                }
-                conns[idx].req_len += (size_t)n;
-                conns[idx].req_buf[conns[idx].req_len] = '\0';
-                handle_client_request(proxy, &conns[idx]);
-            } else {
-                int src_fd = map_is_up[p] ? conns[idx].upstream_fd : conns[idx].client_fd;
-                int dst_fd = map_is_up[p] ? conns[idx].client_fd : conns[idx].upstream_fd;
-                char buf[IO_BUF_SIZE];
-                ssize_t n = recv(src_fd, buf, sizeof(buf), 0);
-                if (n <= 0) {
-                    close_conn(&conns[idx]);
-                    continue;
-                }
-                send_all_blocking_brief(dst_fd, buf, (size_t)n);
-                traffic_record_domain_bytes(&proxy->traffic, conns[idx].host, (uint64_t)n);
+        long long now = now_ms();
+        for (int i = 0; i < MAX_CONNS; ++i) {
+            ProxyConn *c = &conns[i];
+            if (!c->in_use || cli_idx[i] < 0) continue;
+            short crev = pfds[cli_idx[i]].revents;
+            short urev = pfds[up_idx[i]].revents;
+            if (crev != 0 || urev != 0) service_conn(proxy, c, crev, urev);
+            if (c->in_use && c->state == CONN_CONNECTING && now >= c->deadline_ms) {
+                check_connect(proxy, c, 1);
+                if (c->in_use) service_conn(proxy, c, 0, 0);
             }
+            if (c->in_use && c->state == CONN_DRAINING && now >= c->deadline_ms) close_conn(c);
         }
     }
 

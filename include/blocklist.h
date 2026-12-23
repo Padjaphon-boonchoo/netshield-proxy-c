@@ -23,7 +23,13 @@ int domain_table_insert(DomainTable *tbl, const char *domain);
 int domain_table_is_blocked(DomainTable *tbl, const char *host);
 int domain_table_load_file(DomainTable *tbl, const char *path);
 
+/* Upper bound on distinct hosts tracked for traffic stats; new hosts beyond it are ignored. */
+#define TRAFFIC_MAX_DOMAINS 4096
+
 void traffic_record_domain_bytes(DomainTable *tbl, const char *host, uint64_t bytes);
+void traffic_record_blocked_hit(DomainTable *tbl, const char *host);
+/* Writes a JSON object into buf; if the domain list does not fit it is cut short
+ * (still valid JSON, with "truncated":true). Returns the length written. */
 size_t traffic_format_json(const DomainTable *tbl, uint64_t total_allowed, uint64_t total_blocked, char *buf, size_t cap);
 
 #endif

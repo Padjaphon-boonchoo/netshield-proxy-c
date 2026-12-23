@@ -29,6 +29,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    signal(SIGPIPE, SIG_IGN); /* a peer closing mid-write must not kill the proxy */
     signal(SIGINT, handle_sig);
     signal(SIGTERM, handle_sig);
     printf("NetShield HTTP/CONNECT proxy listening on 127.0.0.1:%u (stats: http://netshield.local/stats)\n",

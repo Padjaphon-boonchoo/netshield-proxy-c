@@ -147,34 +147,56 @@ int domain_table_load_file(DomainTable *tbl, const char *path) {
     return 0;
 }
 
-void traffic_record_domain_bytes(DomainTable *tbl, const char *host, uint64_t bytes) {
+/* Look up a traffic entry, creating it only while the table is below its cap,
+ * so a client cycling through hostnames cannot grow memory without bound. */
+static DomainEntry *traffic_entry(DomainTable *tbl, const char *host) {
     char *lower = dup_lower(host);
-    if (!lower) return;
-    DomainEntry *e = find_or_insert(tbl, lower, 1);
-    if (e) e->allowed_bytes += bytes;
+    if (!lower) return NULL;
+    DomainEntry *e = find_or_insert(tbl, lower, 0);
+    if (!e && tbl->count < TRAFFIC_MAX_DOMAINS) e = find_or_insert(tbl, lower, 1);
     free(lower);
+    return e;
+}
+
+void traffic_record_domain_bytes(DomainTable *tbl, const char *host, uint64_t bytes) {
+    DomainEntry *e = traffic_entry(tbl, host);
+    if (e) e->allowed_bytes += bytes;
+}
+
+void traffic_record_blocked_hit(DomainTable *tbl, const char *host) {
+    DomainEntry *e = traffic_entry(tbl, host);
+    if (e) e->blocked_hits++;
 }
 
 size_t traffic_format_json(const DomainTable *tbl, uint64_t total_allowed, uint64_t total_blocked, char *buf, size_t cap) {
-    size_t pos = 0;
-    int n = snprintf(buf, cap, "{\"allowed_requests\":%llu,\"blocked_requests\":%llu,\"domains\":[",
-                     (unsigned long long)total_allowed, (unsigned long long)total_blocked);
-    if (n < 0 || (size_t)n >= cap) return 0;
-    pos = (size_t)n;
+    static const char tail_ok[] = "]}";
+    static const char tail_cut[] = "],\"truncated\":true}";
+    if (cap < sizeof(tail_cut)) return 0;
+    size_t limit = cap - sizeof(tail_cut); /* always leave room for the longest tail + NUL */
 
-    int first = 1;
+    int n = snprintf(buf, limit, "{\"allowed_requests\":%llu,\"blocked_requests\":%llu,\"domains\":[",
+                     (unsigned long long)total_allowed, (unsigned long long)total_blocked);
+    if (n < 0 || (size_t)n >= limit) return 0;
+    size_t pos = (size_t)n;
+
+    int first = 1, truncated = 0;
     for (size_t i = 0; i < tbl->capacity; ++i) {
         if (!tbl->buckets[i].in_use) continue;
         const DomainEntry *e = &tbl->buckets[i];
         if (e->blocked_hits == 0 && e->allowed_bytes == 0) continue;
-        n = snprintf(buf + pos, cap - pos, "%s{\"domain\":\"%s\",\"blocked_hits\":%llu,\"allowed_bytes\":%llu}",
+        n = snprintf(buf + pos, limit - pos, "%s{\"domain\":\"%s\",\"blocked_hits\":%llu,\"allowed_bytes\":%llu}",
                      first ? "" : ",", e->domain,
                      (unsigned long long)e->blocked_hits,
                      (unsigned long long)e->allowed_bytes);
-        if (n < 0 || pos + (size_t)n + 4 >= cap) break;
+        if (n < 0 || (size_t)n >= limit - pos) {
+            truncated = 1;
+            break;
+        }
         pos += (size_t)n;
         first = 0;
     }
-    n = snprintf(buf + pos, cap - pos, "]}");
-    return (n > 0) ? pos + (size_t)n : pos;
+    const char *tail = truncated ? tail_cut : tail_ok;
+    size_t tlen = strlen(tail);
+    memcpy(buf + pos, tail, tlen + 1);
+    return pos + tlen;
 }
